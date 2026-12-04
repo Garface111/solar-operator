@@ -197,6 +197,68 @@ _send_via_resend._last_error = None  # type: ignore[attr-defined]
 _send_via_resend_raw = _send_via_resend
 
 
+# ── RECIPIENT MUTE (Ford 2026-12-03: "stop me from receiving emails from array
+# operator") ──────────────────────────────────────────────────────────────────
+# EMAIL_MUTED_RECIPIENTS = comma/semicolon list of addresses this codebase never
+# mails: they are dropped from to/cc/bcc on every send, whichever job sends it
+# (morning digest, inverter alerts, Energy Agent escalations, verification packs,
+# billing summaries, operator copies, and anything added later). Gmail matching
+# ignores dots and +tags, so muting ford.genereaux@gmail.com also mutes
+# ford.genereaux+norwich@gmail.com, but not a different account such as
+# ford.genereaux1@gmail.com.
+#
+# Sign-in and account mail (magic links, email-change confirmation) and sends a
+# person triggers on purpose ("send me a test") still go out: a mute must never
+# lock anyone out of their account. A send whose every recipient is muted is
+# skipped and reported as delivered, so jobs mark it handled instead of retrying
+# it forever or raising a send-failure alert. Undo: clear the variable.
+_MUTE_EXEMPT_CALLERS = frozenset({
+    "account.py:issue_magic_link",
+    "account.py:update_email",
+    "account.py:test_send_email_template",
+    "app.py:test_email",
+    "array_owners.py:test_alert_settings",
+})
+
+
+def _mute_key(addr) -> str:
+    """Canonical form for mute matching: bare address, lowercase, no +tag;
+    Gmail local parts also lose their dots (Gmail ignores them)."""
+    a = str(addr or "").strip().lower()
+    m = re.search(r"<([^<>]+)>", a)
+    if m:
+        a = m.group(1).strip()
+    local, sep, domain = a.rpartition("@")
+    if not sep:
+        return a
+    local = local.split("+", 1)[0]
+    if domain in ("gmail.com", "googlemail.com"):
+        local, domain = local.replace(".", ""), "gmail.com"
+    return f"{local}@{domain}"
+
+
+def _muted_keys() -> frozenset:
+    raw = os.getenv("EMAIL_MUTED_RECIPIENTS", "") or ""
+    return frozenset(_mute_key(x) for x in re.split(r"[,;\s]+", raw) if x.strip())
+
+
+def _split_muted(field, muted: frozenset) -> tuple[list[str], list[str]]:
+    """(kept, dropped) for a to/cc/bcc field given as a str, a list, or None."""
+    if not field:
+        return [], []
+    items = [field] if isinstance(field, str) else [str(x) for x in field if x]
+    flat: list[str] = []
+    for it in items:
+        # A bare "a@x, b@y" string is a list; a display name may hold a comma.
+        if "," in it and "<" not in it:
+            flat.extend(p.strip() for p in it.split(",") if p.strip())
+        else:
+            flat.append(it.strip())
+    kept = [a for a in flat if _mute_key(a) not in muted]
+    dropped = [a for a in flat if _mute_key(a) in muted]
+    return kept, dropped
+
+
 def _send_via_resend(to: str, subject: str, html: str, text: str | None = None,
                      attachments: list[dict] | None = None,
                      cc: list[str] | str | None = None,
@@ -217,6 +279,39 @@ def _send_via_resend(to: str, subject: str, html: str, text: str | None = None,
     _resend_receipt.set(None)
     _send_outcome.set("not_sent")
     _send_failure.set({})
+    _muted = _muted_keys()
+    if _muted:
+        import sys as _sysm
+        try:
+            _fm = _sysm._getframe(1)
+            _caller = f"{os.path.basename(_fm.f_code.co_filename)}:{_fm.f_code.co_name}"
+        except Exception:  # noqa: BLE001
+            _caller = ""
+        if _caller not in _MUTE_EXEMPT_CALLERS:
+            _to_k, _to_d = _split_muted(to, _muted)
+            _cc_k, _cc_d = _split_muted(cc, _muted)
+            _bcc_k, _bcc_d = _split_muted(bcc, _muted)
+            _dropped = _to_d + _cc_d + _bcc_d
+            if _dropped:
+                if not _to_k:
+                    # The muted address was the main recipient: whoever was
+                    # copied becomes the recipient instead.
+                    if _cc_k:
+                        _to_k, _cc_k = _cc_k, []
+                    elif _bcc_k:
+                        _to_k, _bcc_k = _bcc_k, []
+                if not _to_k:
+                    logger.info("email muted (no recipient left): subject=%r caller=%s",
+                                subject, _caller)
+                    _send_via_resend._last_id = None
+                    _send_via_resend._last_error = None
+                    _send_outcome.set("muted")
+                    return True
+                logger.info("email muted for %d recipient(s): subject=%r caller=%s",
+                            len(_dropped), subject, _caller)
+                to = _to_k[0] if len(_to_k) == 1 else _to_k
+                cc = _cc_k or None
+                bcc = _bcc_k or None
     try:
         import sys as _sys0
         from . import email_archive as _pf
