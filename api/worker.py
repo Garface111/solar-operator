@@ -25,6 +25,7 @@ from sqlalchemy import select
 from .db import SessionLocal, DATA_DIR
 from .models import Tenant, UtilityAccount, UtilitySession, Bill, Job, now
 from .adapters import get_adapter
+from .adapters.gmp import GmpRateLimited
 from .sessions import token_for_account
 
 log = logging.getLogger(__name__)
@@ -357,6 +358,8 @@ def _backfill_missing_bill_pdfs(db, tenant_id: str, account: UtilityAccount,
             datetime.utcnow() + timedelta(days=1),
             timeout=90,
         )
+    except GmpRateLimited:
+        raise
     except Exception as e:  # noqa: BLE001
         return {"saved": 0, "reason": f"transactions fetch failed: {type(e).__name__}: {e}",
                 "missing_periods": len(missing)}
@@ -463,6 +466,8 @@ def _capture_current_bill_pdf(db, tenant_id: str, account: UtilityAccount,
                 bill.pdf_content_type = ctype or "application/pdf"
                 return {"saved": True, "bill_id": bill.id, "bytes": len(data), "replaced": replaced,
                         "via": "transactions", "doc_date": chosen.get("date")}
+        except GmpRateLimited:
+            raise
         except Exception:  # noqa: BLE001 — fall through to the legacy currentBillUrl path
             pass
 
@@ -527,7 +532,7 @@ def _pull_via_pdf(db, tenant_id: str, account: UtilityAccount, adapter) -> dict:
     }
 
 
-def pull_bills_for_tenant(tenant_id: str) -> dict:
+def pull_bills_for_tenant(tenant_id: str, *, gmp_slot: int | None = None) -> dict:
     """Pull all available bills for every enabled account for one tenant.
     Returns a per-account result summary."""
     results: list[dict] = []
@@ -543,12 +548,16 @@ def pull_bills_for_tenant(tenant_id: str) -> dict:
         if getattr(tenant, "is_demo", False):
             return {"skipped": "demo tenant", "tenant_id": tenant_id, "accounts": 0}
 
-        accounts = db.execute(
-            select(UtilityAccount).where(
-                UtilityAccount.tenant_id == tenant_id,
-                UtilityAccount.enabled == True,
-            )
-        ).scalars().all()
+        query = select(UtilityAccount).where(
+            UtilityAccount.tenant_id == tenant_id,
+            UtilityAccount.enabled.is_(True),
+            UtilityAccount.deleted_at.is_(None),
+        )
+        if gmp_slot is not None:
+            # A quarter of GMP accounts per six-hour slot, once per account per day.
+            query = query.where((UtilityAccount.provider != "gmp") |
+                                (UtilityAccount.id % 4 == gmp_slot))
+        accounts = db.scalars(query).all()
 
         for acc in accounts:
             # Commit each account's writes BEFORE the next account's external API
@@ -575,6 +584,10 @@ def pull_bills_for_tenant(tenant_id: str) -> dict:
                         rj = _pull_via_json(db, tenant_id, acc, adapter, jwt)
                         _tracker_append_for_account(db, tenant_id, acc, rj)
                         results.append(rj)
+                        continue
+                    except GmpRateLimited:
+                        results.append({"account": acc.account_number, "status": "deferred",
+                                        "reason": "GMP rate limit"})
                         continue
                     except Exception as e:
                         json_err = f"{type(e).__name__}: {e}"
@@ -660,6 +673,9 @@ def pull_account_bills(tenant_id: str, account_id: int) -> dict:
                 _transform_after_pull()
                 db.commit()
                 return r
+            except GmpRateLimited:
+                db.commit()
+                return {"status": "deferred", "reason": "GMP rate limit"}
             except Exception as e:  # noqa: BLE001
                 json_err = f"{type(e).__name__}: {e}"
         try:
@@ -690,7 +706,8 @@ def run_job(job_id: int) -> dict:
 
         try:
             if job.kind == "pull_bills":
-                result = pull_bills_for_tenant(job.tenant_id)
+                slot = (job.payload or {}).get("gmp_slot")
+                result = pull_bills_for_tenant(job.tenant_id, gmp_slot=slot)
             else:
                 raise ValueError(f"unknown job kind: {job.kind}")
             job.status = "succeeded"

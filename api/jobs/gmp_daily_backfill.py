@@ -285,7 +285,7 @@ def backfill_account(
         # was necessarily incomplete, so we re-pull it until it closes; the
         # sponge's unique (account, window) upsert overwrites it in place, so
         # re-pulling costs nothing in rows.
-        stored: set[tuple] = set()
+        stored: dict[tuple, int] = {}
         if not force_refetch:
             for r in db.execute(
                 select(GmpUsageRaw.window_start, GmpUsageRaw.window_end,
@@ -295,9 +295,9 @@ def backfill_account(
                 ws_, we_, status_, fetched_ = r[0], r[1], r[2], r[3]
                 # keep 404 windows in the skip set too (don't re-probe the floor)
                 if status_ == 404:
-                    stored.add((ws_, we_))
+                    stored[(ws_, we_)] = status_
                 elif fetched_ is not None and fetched_.date() > we_:
-                    stored.add((ws_, we_))
+                    stored[(ws_, we_)] = status_
 
         # Anchor the walk to a FIXED grid based at MIN_FLOOR_DATE -- NOT to
         # today. The skip key is the exact (window_start, window_end) pair, so a
@@ -311,15 +311,18 @@ def backfill_account(
         earliest = latest = None
         floor: Optional[date] = None
 
-        for start, end, fetch_end in plan_windows(
+        for index, (start, end, fetch_end) in enumerate(plan_windows(
             date.today(), window_days, max_windows
-        ):
+        )):
             key = (start, end)
             # Always re-pull the newest window (idx 0, still-changing data);
             # skip already-stored older windows unless force_refetch.
-            is_newest = summary["windows_fetched"] == 0 and summary["windows_skipped"] == 0
+            is_newest = index == 0
             if not force_refetch and key in stored and not is_newest:
                 summary["windows_skipped"] += 1
+                empty_streak = empty_streak + 1 if stored[key] == 404 else 0
+                if empty_streak >= EMPTY_STREAK_STOP:
+                    break
                 continue
 
             csv_text, parsed, status_code, retried = _fetch_one_window(
@@ -345,6 +348,8 @@ def backfill_account(
                 # no way to tell (Ford, 2026-07-08: "find every instance of us
                 # intentionally sabotaging our own reliability").
                 for attempt, backoff in enumerate(WINDOW_ERROR_BACKOFF_SECONDS, start=1):
+                    if status_code == 429:
+                        break
                     time.sleep(backoff)
                     csv_text, parsed, status_code, retried = _fetch_one_window(
                         db, sess, account, jwt, start, fetch_end
@@ -355,6 +360,11 @@ def backfill_account(
                         break
                     log.warning("gmp backfill: account %s window %s..%s retry %d/%d got HTTP %s",
                                account_id, start, end, attempt, WINDOW_ERROR_RETRIES, status_code)
+                if status_code == 429:
+                    summary["rate_limited"] = True
+                    summary["status"] = "partial"
+                    summary["errors"].append(f"{start}..{end}: HTTP 429; sweep deferred")
+                    break
                 if status_code != 200:
                     summary["errors"].append(f"{start}..{end}: HTTP {status_code} (gave up after "
                                              f"{WINDOW_ERROR_RETRIES} retries)")
@@ -413,8 +423,8 @@ def _fetch_one_window(db, sess, account, jwt, start, end):
             csv_text = gmp_adapter.fetch_usage_csv(account.account_number, jwt, mid, end)
             parsed = gmp_adapter.parse_usage_csv_to_daily(csv_text)
             return csv_text, parsed, 200, retried
-        except Exception:
-            return "", _empty_parsed(), 503, retried
+        except Exception as exc:
+            return "", _empty_parsed(), 429 if _status_of(exc) == 429 else 503, retried
     except ValueError as exc:
         msg = str(exc)
         if ("401" in msg or "403" in msg) and sess.refresh_token:
@@ -443,7 +453,7 @@ def _empty_parsed() -> dict:
 
 def _status_of(exc: Exception) -> int:
     s = str(exc)
-    for code in ("404", "401", "403", "500", "502", "503"):
+    for code in ("429", "404", "401", "403", "500", "502", "503"):
         if code in s:
             return int(code)
     return 599  # unknown
@@ -497,7 +507,10 @@ def backfill_tenant(
             totals["accounts_error"] += 1
         else:
             totals["accounts_skipped"] += 1
+        if r.get("rate_limited"):
+            break
     return {"tenant_id": tenant_id, "accounts": len(accts), "totals": totals,
+            "rate_limited": any(r.get("rate_limited") for r in results),
             "per_account": results}
 
 
