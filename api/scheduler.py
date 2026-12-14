@@ -99,8 +99,10 @@ def enqueue_pull_for_all_tenants():
         tenants = db.execute(
             select(Tenant).where(Tenant.active == True, Tenant.is_demo.is_(False))
         ).scalars().all()
+        slot = datetime.utcnow().hour // 6
         for t in tenants:
-            db.add(Job(tenant_id=t.id, kind="pull_bills", payload={}, status="queued"))
+            db.add(Job(tenant_id=t.id, kind="pull_bills",
+                       payload={"gmp_slot": slot}, status="queued"))
         db.commit()
     return len(tenants)
 
@@ -1692,7 +1694,7 @@ def start():
     # Every 6 hours, enqueue pull-bills jobs for each active tenant
     scheduler.add_job(
         enqueue_pull_for_all_tenants,
-        "interval", hours=6, id="enqueue_pull_bills", replace_existing=True,
+        CronTrigger(hour="0,6,12,18", minute=0, timezone="UTC"), id="enqueue_pull_bills", replace_existing=True,
     )
 
     # Monthly offtaker billing summary — fires N days after a period's last
@@ -2105,32 +2107,16 @@ def start():
         CronTrigger(day_of_week="mon", hour=13, minute=0),
         id="ea_weekly_checkin", replace_existing=True,
     )
-    # Daily at 05:00 UTC: GMP daily-generation sponge top-up. Walks each GMP
-    # meter's full multi-year history on first run, then incrementally tops up.
-    # Feeds Trends + Reports with GMP data hands-free. Runs after the 03:xx
-    # inverter pulls and before the 09:00 report deliveries.
-    scheduler.add_job(
-        _run_gmp_daily_backfill,
-        CronTrigger(hour=5, minute=0),
-        id="gmp_daily_backfill", replace_existing=True,
-        max_instances=1, coalesce=True,
-    )
-    # Second top-up at 11:35 UTC (~7:35am ET), just ahead of the 12:00 morning
-    # digest: GMP interval data for YESTERDAY usually has not settled at the
-    # 05:00 run (partial day, trimmed by the digest as incomplete), so without
-    # this the digest utility figures sit a day older than they need to. The
-    # job is incremental (walks only missing recent days), so the second run is
-    # cheap.
+    # One daily meter sweep, after yesterday's intervals settle and before the digest.
     scheduler.add_job(
         _run_gmp_daily_backfill,
         CronTrigger(hour=11, minute=35),
-        id="gmp_daily_backfill_predigest", replace_existing=True,
+        id="gmp_daily_backfill", replace_existing=True,
         max_instances=1, coalesce=True,
     )
     # Daily at 05:30 UTC: Bill→daily transform. Converts captured GMP bills'
     # generation into bill_prorate DailyGeneration rows so parsed bills SHOW in
-    # Trends + merge with inverter data. Runs AFTER the 05:00 GMP daily-interval
-    # backfill so granular GMP-API days land first; bill-prorate only fills the
+    # Trends + merge with inverter data. Bill-prorate only fills the
     # remaining gaps and never overwrites a real metered reading.
     scheduler.add_job(
         _run_bill_to_daily,
@@ -2486,6 +2472,8 @@ def _run_gmp_daily_backfill() -> None:
         with SessionLocal() as db:
             tenant_ids = db.execute(
                 _select(UtilityAccount.tenant_id)
+                .join(Tenant, Tenant.id == UtilityAccount.tenant_id)
+                .where(Tenant.active.is_(True), Tenant.is_demo.is_(False))
                 .where(UtilityAccount.provider == "gmp",
                        UtilityAccount.enabled == True,  # noqa: E712
                        UtilityAccount.deleted_at.is_(None))
@@ -2498,6 +2486,9 @@ def _run_gmp_daily_backfill() -> None:
             ins += t.get("daily_inserted", 0)
             upd += t.get("daily_updated", 0)
             errs += t.get("accounts_error", 0)
+            if r.get("rate_limited"):
+                logger.warning("GMP rate limited the daily meter sweep; deferring remaining accounts")
+                break
         logger.info(
             "gmp_daily_backfill: tenants=%d daily_inserted=%d daily_updated=%d account_errors=%d",
             len(tenant_ids), ins, upd, errs,

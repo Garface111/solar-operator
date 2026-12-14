@@ -91,3 +91,54 @@ def test_persistent_window_failure_is_marked_partial_not_ok(monkeypatch):
     assert any("retries" in e for e in out["errors"])
     # Initial attempt + WINDOW_ERROR_RETRIES retries, all exhausted.
     assert calls["n"] == 1 + backfill.WINDOW_ERROR_RETRIES
+
+def test_cached_floor_stops_repeat_history_walk(monkeypatch):
+    monkeypatch.setattr(backfill, "_usable_session", lambda db, account: _fake_session())
+    calls = []
+    def fetch(db, sess, account, jwt, start, end):
+        calls.append(start)
+        return "", _empty_parsed(), 404, False
+
+    monkeypatch.setattr(backfill, "_fetch_one_window", fetch)
+    account_id = _mk_gmp_account()
+    backfill.backfill_account(None, account_id)
+    assert len(calls) == 2
+    backfill.backfill_account(None, account_id)
+    assert calls == [calls[0], calls[1], calls[0]]
+
+
+def test_rate_limit_stops_retries_and_remaining_accounts(monkeypatch):
+    monkeypatch.setattr(backfill, "_usable_session", lambda db, account: _fake_session())
+    calls = []
+    def fetch(*args):
+        calls.append(1)
+        raise backfill.gmp_adapter.GmpRateLimited("GMP HTTP 429: cooldown started")
+
+    monkeypatch.setattr(backfill.gmp_adapter, "fetch_usage_csv", fetch)
+    account_id = _mk_gmp_account()
+    with SessionLocal() as db:
+        tid = db.get(UtilityAccount, account_id).tenant_id
+        db.add(UtilityAccount(tenant_id=tid, provider="gmp", account_number="second", enabled=True))
+        db.commit()
+    result = backfill.backfill_tenant(tid)
+    assert result["rate_limited"] and result["accounts"] == 2
+    assert result["totals"]["accounts_partial"] == 1
+    assert len(calls) == 1
+
+
+def test_cooldown_blocks_other_api_calls_until_retry_after(monkeypatch):
+    import httpx
+    import pytest
+    adapter = backfill.gmp_adapter
+    clock = [0]
+    monkeypatch.setattr(adapter, "_cooldown_until", 0)
+    monkeypatch.setattr(adapter.time, "monotonic", lambda: clock[0])
+    responses = iter([httpx.Response(429, headers={"Retry-After": "7200"}), httpx.Response(200)])
+    with httpx.Client(transport=httpx.MockTransport(lambda req: next(responses))) as client:
+        with pytest.raises(adapter.GmpRateLimited):
+            adapter._api_get(client, "https://test.invalid/bills")
+        clock[0] = 7199
+        with pytest.raises(adapter.GmpRateLimited):
+            adapter._api_get(client, "https://test.invalid/usage")
+        clock[0] = 7200
+        assert adapter._api_get(client, "https://test.invalid/usage").status_code == 200

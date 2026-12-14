@@ -21,13 +21,45 @@ Two bill-fetch strategies, in preference order:
 """
 from __future__ import annotations
 import re, html as htmllib, urllib.parse, pathlib
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
+import time
 from typing import Any
 import httpx, pdfplumber
 from ._gmp_clean import clean_gmp_nickname
 
 PROVIDER = "gmp"
 GMP_API_BASE = "https://api.greenmountainpower.com"
+
+
+class GmpRateLimited(ValueError):
+    """GMP has asked this process to pause API requests."""
+
+
+_cooldown_until = 0.0
+_cooldown_lock = Lock()
+
+
+def _api_get(client, url, **kwargs):
+    global _cooldown_until
+    with _cooldown_lock:
+        if time.monotonic() < _cooldown_until:
+            raise GmpRateLimited("GMP HTTP 429: cooldown active")
+    response = client.get(url, **kwargs)
+    if response.status_code == 429:
+        retry = response.headers.get("Retry-After", "")
+        try:
+            seconds = int(retry)
+        except ValueError:
+            try:
+                seconds = (parsedate_to_datetime(retry) - datetime.now(timezone.utc)).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                seconds = 0
+        with _cooldown_lock:
+            _cooldown_until = max(_cooldown_until, time.monotonic() + max(3600, seconds))
+        raise GmpRateLimited("GMP HTTP 429: cooldown started")
+    return response
 
 
 # ─── Daily 15-minute interval USAGE CSV (the multi-year DATA SPONGE) ──────────
@@ -93,7 +125,7 @@ def fetch_usage_csv(account_number: str, jwt: str, start, end, timeout: float = 
     params = {"startDate": sd, "endDate": ed, "format": "csv"}
     try:
         with httpx.Client(timeout=timeout, headers=headers) as c:
-            r = c.get(url, params=params)
+            r = _api_get(c, url, params=params)
     except httpx.TimeoutException as exc:
         raise GmpUsageTimeout(f"GMP usage CSV timed out for {sd}..{ed}") from exc
     if r.status_code == 404:
@@ -442,7 +474,7 @@ def fetch_bills_json(account_number: str, jwt: str, timeout: int = 30) -> list[d
     }
     url = f"{GMP_API_BASE}/api/v2/accounts/{account_number}/bills"
     with httpx.Client(timeout=timeout, headers=headers) as c:
-        r = c.get(url)
+        r = _api_get(c, url)
     if r.status_code != 200:
         raise ValueError(f"GMP JSON API returned HTTP {r.status_code}")
     return r.json()
@@ -467,7 +499,7 @@ def fetch_transactions(account_number: str, jwt: str, start, end, timeout: int =
     ed = end.strftime("%Y-%m-%dT00:00:00-04:00") if hasattr(end, "strftime") else str(end)
     url = f"{GMP_API_BASE}/api/v2/accounts/{account_number}/transactions"
     with httpx.Client(timeout=timeout, headers=headers) as c:
-        r = c.get(url, params={"startDate": sd, "endDate": ed})
+        r = _api_get(c, url, params={"startDate": sd, "endDate": ed})
     if r.status_code != 200:
         raise ValueError(f"GMP transactions returned HTTP {r.status_code}")
     data = r.json()
